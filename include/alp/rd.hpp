@@ -163,7 +163,7 @@ struct rd_encoder {
 
 		// Decoding
 		for (size_t i = 0; i < config::VECTOR_SIZE; i++) {
-			uint16_t left  = stt.left_parts_dict[left_parts[i]];
+			uint16_t left  = (left_parts[i] < stt.actual_dictionary_size) ? stt.left_parts_dict[left_parts[i]] : 0;
 			UT       right = right_parts[i];
 			out[i]         = (static_cast<UT>(left) << stt.right_bit_width) | right;
 		}
