@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-#ifdef __AVX2__
+#if defined(__SSE2__) || defined(__AVX2__) || defined(__AVX512F__)
 
 #include <immintrin.h>
 
@@ -311,92 +311,219 @@ struct encoder {
 	                                   ST*                  encoded_integers,
 	                                   const factor_idx_t   factor_idx,
 	                                   const exponent_idx_t exponent_idx) {
-		// These arrays are thread_local static to ensure thread safety during multithreaded compression.
-		// See: https://github.com/cwida/ALP/issues/41 for discussion.
-		// Without thread_local, static arrays would be shared between threads, causing data races.
-		alignas(64) thread_local static PT ENCODED_VALUE_ARR[1024];
-		alignas(64) thread_local static PT VALUE_ARR_WITHOUT_SPECIALS[1024];
-		alignas(64) thread_local static UT TMP_INDEX_ARR[1024];
+		constexpr size_t CHUNK = 64;
+		alignas(64) PT   values_no_specials[CHUNK];
+		alignas(64) PT   decoded_values[CHUNK];
 
-		exp_p_t  current_exceptions_count {0};
-		uint64_t exceptions_idx {0};
+		const auto* tmp_input             = reinterpret_cast<const UT*>(input_vector);
+		exp_p_t     exceptions_idx        = 0;
+		ST          a_non_exception_value = 0;
+		bool        has_non_exc           = false;
 
-		// make copy of input with all special values replaced by  ENCODING_UPPER_LIMIT
-		const auto* tmp_input = reinterpret_cast<const UT*>(input_vector);
-		for (size_t i {0}; i < config::VECTOR_SIZE; i++) {
-			const auto is_special =
-			    ((tmp_input[i] & Constants<PT>::SIGN_BIT_MASK) >=
-			     Constants<PT>::EXPONENTIAL_BITS_MASK) // any NaN, +inf and -inf
-			                                           // (https://stackoverflow.com/questions/29730530/)
-			    || tmp_input[i] == Constants<PT>::NEGATIVE_ZERO;
-
-			if (is_special) {
-				VALUE_ARR_WITHOUT_SPECIALS[i] = ENCODING_UPPER_LIMIT;
-			} else {
-				VALUE_ARR_WITHOUT_SPECIALS[i] = input_vector[i];
+		for (size_t base {0}; base < config::VECTOR_SIZE; base += CHUNK) {
+			// Replace special values (NaN, +/-inf, -0.0) with ENCODING_UPPER_LIMIT
+			for (size_t j {0}; j < CHUNK; ++j) {
+				const UT   bits       = tmp_input[base + j];
+				const bool is_special = ((bits & Constants<PT>::SIGN_BIT_MASK) >= Constants<PT>::EXPONENTIAL_BITS_MASK) ||
+				                        (bits == Constants<PT>::NEGATIVE_ZERO);
+				values_no_specials[j] = is_special ? static_cast<PT>(ENCODING_UPPER_LIMIT) : input_vector[base + j];
 			}
-		}
 
-#pragma clang loop vectorize_width(64)
-		for (size_t i {0}; i < config::VECTOR_SIZE; i++) {
-			auto const actual_value = VALUE_ARR_WITHOUT_SPECIALS[i];
-
-			// Attempt conversion
-			const ST encoded_value = encode_value<false>(actual_value, factor_idx, exponent_idx);
-			encoded_integers[i]    = encoded_value;
-			const PT decoded_value = decoder<PT>::decode_value(encoded_value, factor_idx, exponent_idx);
-			ENCODED_VALUE_ARR[i]   = decoded_value;
-		}
+			for (size_t j {0}; j < CHUNK; ++j) {
+				const PT actual_value      = values_no_specials[j];
+				const ST encoded_value     = encode_value<false>(actual_value, factor_idx, exponent_idx);
+				encoded_integers[base + j] = encoded_value;
+				decoded_values[j]          = decoder<PT>::decode_value(encoded_value, factor_idx, exponent_idx);
+			}
 
 #ifdef __AVX512F__
-		if constexpr (std::is_same_v<PT, double>) {
-			for (size_t i {0}; i < config::VECTOR_SIZE; i = i + 8) {
-				__m512d l            = _mm512_loadu_pd(ENCODED_VALUE_ARR + i);
-				__m512d r            = _mm512_loadu_pd(VALUE_ARR_WITHOUT_SPECIALS + i);
-				__m512i index        = _mm512_loadu_pd(DOUBLE_INDEX_ARR + i);
-				auto    is_exception = _mm512_cmpneq_pd_mask(l, r);
-				_mm512_mask_compressstoreu_pd(TMP_INDEX_ARR + exceptions_idx, is_exception, index);
-				exceptions_idx += LOOKUP_TABLE[is_exception];
+			if constexpr (std::is_same_v<PT, double>) {
+				for (size_t j {0}; j < CHUNK; j += 8) {
+					const __m512d  l    = _mm512_load_pd(decoded_values + j);
+					const __m512d  r    = _mm512_load_pd(values_no_specials + j);
+					const __mmask8 mask = _mm512_cmpneq_pd_mask(l, r);
+					if (mask == 0) {
+						if (!has_non_exc) {
+							a_non_exception_value = encoded_integers[base + j];
+							has_non_exc           = true;
+						}
+					} else {
+						if (!has_non_exc && mask != 0xFF) {
+							const auto first_good = static_cast<unsigned>(__builtin_ctz(~static_cast<unsigned>(mask)));
+							a_non_exception_value = encoded_integers[base + j + first_good];
+							has_non_exc           = true;
+						}
+						unsigned m = mask;
+						while (m != 0) {
+							const auto   lane                    = static_cast<unsigned>(__builtin_ctz(m));
+							const size_t pos                     = base + j + lane;
+							exceptions[exceptions_idx]           = input_vector[pos];
+							exceptions_positions[exceptions_idx] = static_cast<exp_p_t>(pos);
+							exceptions_idx++;
+							m &= m - 1;
+						}
+					}
+				}
+			} else {
+				for (size_t j {0}; j < CHUNK; j += 16) {
+					const __m512   l    = _mm512_load_ps(decoded_values + j);
+					const __m512   r    = _mm512_load_ps(values_no_specials + j);
+					const uint16_t mask = _mm512_cmpneq_ps_mask(l, r);
+					if (mask == 0) {
+						if (!has_non_exc) {
+							a_non_exception_value = encoded_integers[base + j];
+							has_non_exc           = true;
+						}
+					} else {
+						if (!has_non_exc && mask != 0xFFFF) {
+							const auto first_good = static_cast<unsigned>(__builtin_ctz(~static_cast<unsigned>(mask)));
+							a_non_exception_value = encoded_integers[base + j + first_good];
+							has_non_exc           = true;
+						}
+						unsigned m = mask;
+						while (m != 0) {
+							const auto   lane                    = static_cast<unsigned>(__builtin_ctz(m));
+							const size_t pos                     = base + j + lane;
+							exceptions[exceptions_idx]           = input_vector[pos];
+							exceptions_positions[exceptions_idx] = static_cast<exp_p_t>(pos);
+							exceptions_idx++;
+							m &= m - 1;
+						}
+					}
+				}
 			}
-		} else {
-			for (size_t i {0}; i < config::VECTOR_SIZE; i = i + 16) {
-				__m512   l            = _mm512_loadu_ps(ENCODED_VALUE_ARR + i);
-				__m512   r            = _mm512_loadu_ps(VALUE_ARR_WITHOUT_SPECIALS + i);
-				__m512i  index        = _mm512_loadu_si512(FLOAT_INDEX_ARR + i);
-				uint16_t is_exception = _mm512_cmpneq_ps_mask(l, r);
-				_mm512_mask_compressstoreu_ps(TMP_INDEX_ARR + exceptions_idx, is_exception, index);
-				auto n_exceptions = LOOKUP_TABLE[is_exception & 0b0000000011111111] + LOOKUP_TABLE[is_exception >> 8];
-				exceptions_idx += n_exceptions; // Update index
+#elif defined(__AVX2__)
+			if constexpr (std::is_same_v<PT, double>) {
+				for (size_t j {0}; j < CHUNK; j += 4) {
+					const __m256d l    = _mm256_load_pd(decoded_values + j);
+					const __m256d r    = _mm256_load_pd(values_no_specials + j);
+					const int     mask = _mm256_movemask_pd(_mm256_cmp_pd(l, r, _CMP_NEQ_UQ));
+					if (mask == 0) {
+						if (!has_non_exc) {
+							a_non_exception_value = encoded_integers[base + j];
+							has_non_exc           = true;
+						}
+					} else {
+						if (!has_non_exc && mask != 0xF) {
+							const auto first_good = static_cast<unsigned>(__builtin_ctz(~static_cast<unsigned>(mask)));
+							a_non_exception_value = encoded_integers[base + j + first_good];
+							has_non_exc           = true;
+						}
+						unsigned m = static_cast<unsigned>(mask);
+						while (m != 0) {
+							const auto   lane                    = static_cast<unsigned>(__builtin_ctz(m));
+							const size_t pos                     = base + j + lane;
+							exceptions[exceptions_idx]           = input_vector[pos];
+							exceptions_positions[exceptions_idx] = static_cast<exp_p_t>(pos);
+							exceptions_idx++;
+							m &= m - 1;
+						}
+					}
+				}
+			} else {
+				for (size_t j {0}; j < CHUNK; j += 8) {
+					const __m256 l    = _mm256_load_ps(decoded_values + j);
+					const __m256 r    = _mm256_load_ps(values_no_specials + j);
+					const int    mask = _mm256_movemask_ps(_mm256_cmp_ps(l, r, _CMP_NEQ_UQ));
+					if (mask == 0) {
+						if (!has_non_exc) {
+							a_non_exception_value = encoded_integers[base + j];
+							has_non_exc           = true;
+						}
+					} else {
+						if (!has_non_exc && mask != 0xFF) {
+							const auto first_good = static_cast<unsigned>(__builtin_ctz(~static_cast<unsigned>(mask)));
+							a_non_exception_value = encoded_integers[base + j + first_good];
+							has_non_exc           = true;
+						}
+						unsigned m = static_cast<unsigned>(mask);
+						while (m != 0) {
+							const auto   lane                    = static_cast<unsigned>(__builtin_ctz(m));
+							const size_t pos                     = base + j + lane;
+							exceptions[exceptions_idx]           = input_vector[pos];
+							exceptions_positions[exceptions_idx] = static_cast<exp_p_t>(pos);
+							exceptions_idx++;
+							m &= m - 1;
+						}
+					}
+				}
 			}
-		}
+#elif defined(__SSE2__)
+			if constexpr (std::is_same_v<PT, double>) {
+				for (size_t j {0}; j < CHUNK; j += 2) {
+					const __m128d l    = _mm_load_pd(decoded_values + j);
+					const __m128d r    = _mm_load_pd(values_no_specials + j);
+					const int     mask = _mm_movemask_pd(_mm_cmpneq_pd(l, r));
+					if (mask == 0) {
+						if (!has_non_exc) {
+							a_non_exception_value = encoded_integers[base + j];
+							has_non_exc           = true;
+						}
+					} else {
+						if (!has_non_exc && mask != 0x3) {
+							const auto first_good = static_cast<unsigned>(__builtin_ctz(~static_cast<unsigned>(mask)));
+							a_non_exception_value = encoded_integers[base + j + first_good];
+							has_non_exc           = true;
+						}
+						unsigned m = static_cast<unsigned>(mask);
+						while (m != 0) {
+							const auto   lane                    = static_cast<unsigned>(__builtin_ctz(m));
+							const size_t pos                     = base + j + lane;
+							exceptions[exceptions_idx]           = input_vector[pos];
+							exceptions_positions[exceptions_idx] = static_cast<exp_p_t>(pos);
+							exceptions_idx++;
+							m &= m - 1;
+						}
+					}
+				}
+			} else {
+				for (size_t j {0}; j < CHUNK; j += 4) {
+					const __m128 l    = _mm_load_ps(decoded_values + j);
+					const __m128 r    = _mm_load_ps(values_no_specials + j);
+					const int    mask = _mm_movemask_ps(_mm_cmpneq_ps(l, r));
+					if (mask == 0) {
+						if (!has_non_exc) {
+							a_non_exception_value = encoded_integers[base + j];
+							has_non_exc           = true;
+						}
+					} else {
+						if (!has_non_exc && mask != 0xF) {
+							const auto first_good = static_cast<unsigned>(__builtin_ctz(~static_cast<unsigned>(mask)));
+							a_non_exception_value = encoded_integers[base + j + first_good];
+							has_non_exc           = true;
+						}
+						unsigned m = static_cast<unsigned>(mask);
+						while (m != 0) {
+							const auto   lane                    = static_cast<unsigned>(__builtin_ctz(m));
+							const size_t pos                     = base + j + lane;
+							exceptions[exceptions_idx]           = input_vector[pos];
+							exceptions_positions[exceptions_idx] = static_cast<exp_p_t>(pos);
+							exceptions_idx++;
+							m &= m - 1;
+						}
+					}
+				}
+			}
 #else
-		for (size_t i {0}; i < config::VECTOR_SIZE; i++) {
-			auto l                        = ENCODED_VALUE_ARR[i];
-			auto r                        = VALUE_ARR_WITHOUT_SPECIALS[i];
-			auto is_exception             = (l != r);
-			TMP_INDEX_ARR[exceptions_idx] = i;
-			exceptions_idx += is_exception;
-		}
-#endif
-
-		ST a_non_exception_value = 0;
-		for (size_t i {0}; i < config::VECTOR_SIZE; i++) {
-			if (i != TMP_INDEX_ARR[i]) {
-				a_non_exception_value = encoded_integers[i];
-				break;
+			for (size_t j {0}; j < CHUNK; ++j) {
+				if (decoded_values[j] != values_no_specials[j]) {
+					const size_t pos                     = base + j;
+					exceptions[exceptions_idx]           = input_vector[pos];
+					exceptions_positions[exceptions_idx] = static_cast<exp_p_t>(pos);
+					exceptions_idx++;
+				} else if (!has_non_exc) {
+					a_non_exception_value = encoded_integers[base + j];
+					has_non_exc           = true;
+				}
 			}
+#endif
 		}
 
-		for (size_t j {0}; j < exceptions_idx; j++) {
-			size_t     i                                   = TMP_INDEX_ARR[j];
-			const auto actual_value                        = input_vector[i];
-			encoded_integers[i]                            = a_non_exception_value;
-			exceptions[current_exceptions_count]           = actual_value;
-			exceptions_positions[current_exceptions_count] = i;
-			current_exceptions_count                       = current_exceptions_count + 1;
+		for (exp_p_t j {0}; j < exceptions_idx; ++j) {
+			encoded_integers[exceptions_positions[j]] = a_non_exception_value;
 		}
 
-		*exceptions_count = current_exceptions_count;
+		*exceptions_count = exceptions_idx;
 	}
 
 	static inline void encode(const PT*  input_vector,
