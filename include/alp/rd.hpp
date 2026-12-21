@@ -6,6 +6,9 @@
 #include "alp/encoder.hpp"
 #include "alp/sampler.hpp"
 #include <algorithm>
+#if defined(__SSE2__) || defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsign-conversion"
@@ -113,35 +116,68 @@ struct rd_encoder {
 	                          UT*        right_parts,
 	                          uint16_t*  left_parts,
 	                          state<PT>& stt) {
-		const auto* in = reinterpret_cast<const UT*>(dbl_arr);
+		const auto*    in           = reinterpret_cast<const UT*>(dbl_arr);
+		const bw_t     rbw          = stt.right_bit_width;
+		const UT       right_mask   = (rbw >= EXACT_TYPE_BIT_SIZE) ? ~UT {0} : ((UT {1} << rbw) - 1);
+		const uint8_t  dict_size    = stt.actual_dictionary_size;
+		const bool     has_overflow = stt.left_parts_dict_map.size() > dict_size;
+		uint16_t       exceptions_count {0};
 
-		// Cutting the floating point values
+#ifdef __SSE2__
+		const __m128i dict_vec   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(stt.left_parts_dict));
+		const int     valid_mask = (1 << (dict_size * 2)) - 1;
+
 		for (size_t i {0}; i < config::VECTOR_SIZE; ++i) {
-			UT tmp         = in[i];
-			right_parts[i] = tmp & ((1ULL << stt.right_bit_width) - 1);
-			left_parts[i]  = (tmp >> stt.right_bit_width);
-		}
+			const UT       tmp            = in[i];
+			const uint16_t dictionary_key = static_cast<uint16_t>(tmp >> rbw);
+			right_parts[i]                = tmp & right_mask;
 
-		uint16_t exceptions_count {0};
-		// Dictionary encoding for left parts
-		for (size_t i {0}; i < config::VECTOR_SIZE; i++) {
-			uint16_t dictionary_index;
-			auto     dictionary_key = left_parts[i];
-			if (stt.left_parts_dict_map.find(dictionary_key) == stt.left_parts_dict_map.end()) {
-				// If not found on the dictionary we store the smallest non-key index as exception (the dict size)
-				dictionary_index = stt.actual_dictionary_size;
+			const __m128i key_vec = _mm_set1_epi16(static_cast<short>(dictionary_key));
+			const int     match   = _mm_movemask_epi8(_mm_cmpeq_epi16(key_vec, dict_vec)) & valid_mask;
+			if (match != 0) {
+				left_parts[i] = static_cast<uint16_t>(__builtin_ctz(static_cast<unsigned>(match)) >> 1);
 			} else {
-				dictionary_index = stt.left_parts_dict_map[dictionary_key];
-			}
-			left_parts[i] = dictionary_index;
-
-			//! Left parts not found in the dictionary are stored as exceptions
-			if (dictionary_index >= stt.actual_dictionary_size) {
+				uint16_t dictionary_index = dict_size;
+				if (has_overflow) {
+					const auto it = stt.left_parts_dict_map.find(dictionary_key);
+					if (it != stt.left_parts_dict_map.end()) { dictionary_index = it->second; }
+				}
+				left_parts[i]                         = dictionary_index;
 				exceptions[exceptions_count]          = dictionary_key;
-				exception_positions[exceptions_count] = i;
+				exception_positions[exceptions_count] = static_cast<uint16_t>(i);
 				exceptions_count++;
 			}
 		}
+#else
+		uint16_t dict[config::MAX_RD_DICTIONARY_SIZE];
+		for (size_t d {0}; d < config::MAX_RD_DICTIONARY_SIZE; ++d) {
+			dict[d] = stt.left_parts_dict[d];
+		}
+
+		for (size_t i {0}; i < config::VECTOR_SIZE; ++i) {
+			const UT       tmp            = in[i];
+			const uint16_t dictionary_key = static_cast<uint16_t>(tmp >> rbw);
+			right_parts[i]                = tmp & right_mask;
+
+			uint16_t dictionary_index = dict_size;
+			for (uint8_t d {0}; d < dict_size; ++d) {
+				if (dict[d] == dictionary_key) {
+					dictionary_index = d;
+					break;
+				}
+			}
+			if (dictionary_index >= dict_size) {
+				if (has_overflow) {
+					const auto it = stt.left_parts_dict_map.find(dictionary_key);
+					if (it != stt.left_parts_dict_map.end()) { dictionary_index = it->second; }
+				}
+				exceptions[exceptions_count]          = dictionary_key;
+				exception_positions[exceptions_count] = static_cast<uint16_t>(i);
+				exceptions_count++;
+			}
+			left_parts[i] = dictionary_index;
+		}
+#endif
 		stt.exceptions_count  = exceptions_count;
 		exceptions_count_p[0] = exceptions_count;
 	}
@@ -157,23 +193,55 @@ struct rd_encoder {
 	                          uint16_t*  exceptions_count,
 	                          state<PT>& stt) {
 
-		auto* out         = reinterpret_cast<UT*>(a_out);
-		auto* right_parts = unffor_right_arr;
-		auto* left_parts  = unffor_left_arr;
+		auto*      out             = reinterpret_cast<UT*>(a_out);
+		const auto* right_parts    = unffor_right_arr;
+		const auto* left_parts     = unffor_left_arr;
+		const bw_t  right_bit_width = stt.right_bit_width;
 
 		// Decoding
-		for (size_t i = 0; i < config::VECTOR_SIZE; i++) {
-			uint16_t left  = stt.left_parts_dict[left_parts[i]];
-			UT       right = right_parts[i];
-			out[i]         = (static_cast<UT>(left) << stt.right_bit_width) | right;
+#ifdef __AVX2__
+		const __m128i dict_vec   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(stt.left_parts_dict));
+		const __m128i shift_v    = _mm_cvtsi32_si128(right_bit_width);
+		const __m128i hi_byte_1  = _mm_set1_epi16(0x0100);
+		const __m128i oob_mask_v = _mm_set1_epi16(static_cast<short>(0xFFF8));
+		const __m128i zero_v     = _mm_setzero_si128();
+
+		for (size_t i = 0; i < config::VECTOR_SIZE; i += 8) {
+			const __m128i idx       = _mm_loadu_si128(reinterpret_cast<const __m128i*>(left_parts + i));
+			const __m128i idx2      = _mm_add_epi16(idx, idx);
+			const __m128i shuf      = _mm_or_si128(idx2, _mm_add_epi16(_mm_slli_epi16(idx2, 8), hi_byte_1));
+			const __m128i in_bounds = _mm_cmpeq_epi16(_mm_and_si128(idx, oob_mask_v), zero_v);
+			const __m128i left8     = _mm_and_si128(_mm_shuffle_epi8(dict_vec, shuf), in_bounds);
+
+			if constexpr (std::is_same_v<UT, uint64_t>) {
+				const __m256i l0 = _mm256_sll_epi64(_mm256_cvtepu16_epi64(left8), shift_v);
+				const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(right_parts + i));
+				_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), _mm256_or_si256(l0, r0));
+
+				const __m256i l1 = _mm256_sll_epi64(_mm256_cvtepu16_epi64(_mm_srli_si128(left8, 8)), shift_v);
+				const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(right_parts + i + 4));
+				_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i + 4), _mm256_or_si256(l1, r1));
+			} else {
+				const __m256i l0 = _mm256_sll_epi32(_mm256_cvtepu16_epi32(left8), shift_v);
+				const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(right_parts + i));
+				_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), _mm256_or_si256(l0, r0));
+			}
 		}
+#else
+		for (size_t i = 0; i < config::VECTOR_SIZE; i++) {
+			const uint16_t left  = stt.left_parts_dict[left_parts[i]];
+			const UT       right = right_parts[i];
+			out[i]               = (static_cast<UT>(left) << right_bit_width) | right;
+		}
+#endif
 
 		// Exceptions Patching (exceptions only occur in left parts)
-		auto exp_c = exceptions_count[0];
+		const auto exp_c = exceptions_count[0];
 		for (size_t i = 0; i < exp_c; i++) {
-			UT       right               = right_parts[exceptions_positions[i]];
-			uint16_t left                = exceptions[i];
-			out[exceptions_positions[i]] = (static_cast<UT>(left) << stt.right_bit_width) | right;
+			const uint16_t pos   = exceptions_positions[i];
+			const UT       right = right_parts[pos];
+			const uint16_t left  = exceptions[i];
+			out[pos]             = (static_cast<UT>(left) << right_bit_width) | right;
 		}
 	}
 
